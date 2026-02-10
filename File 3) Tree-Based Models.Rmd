@@ -1,0 +1,576 @@
+---
+title: "Math or Mouse (Pt 3)"
+output: html_document
+---
+
+```{r libraries, message=FALSE}
+library(tidyverse)
+library(caret)
+library(vip)
+library(rpart.plot)
+library(randomForest)
+library(gt)
+library(dplyr)
+library(tidyverse)
+library(pROC)
+library(ggplot2)
+```
+
+```{r read the data}
+train <- read.csv("train_features_standardized.csv")
+test <- read.csv("test_features_standardized.csv")
+
+glimpse(train)
+glimpse(test)
+```
+
+
+# Data check
+```{r}
+count(train, Efficiency)
+count(test, Efficiency)
+```
+
+```{r}
+# change efficiency variable : chr -> fct 
+train$Efficiency <- factor(train$Efficiency,
+                              levels = c("False", "True"))
+test$Efficiency <- factor(test$Efficiency,
+                          levels = c("False", "True"))
+glimpse(train)
+
+# check the changed factor 
+levels(train$Efficiency) #1 : False # 2: True (in alphabetical order)
+str(train$Efficiency)
+table(train$Efficiency)
+
+levels(test$Efficiency) #1 : False # 2: True (in alphabetical order)
+str(test$Efficiency)
+table(test$Efficiency)
+
+# deselect the STUDENTID for making tree
+train <- train %>% 
+  dplyr::select(-STUDENTID)
+test <- test %>% 
+  dplyr::select(-STUDENTID)
+
+glimpse(train)
+glimpse(test)
+
+```
+
+
+
+
+# Decision Tree
+```{r}
+### check the best CP 
+set.seed(1234)
+
+train$Efficiency <- factor(train$Efficiency, levels = c("False", "True"))
+test$Efficiency <- factor(test$Efficiency, levels = c("False", "True"))
+
+train_control <- trainControl(method = "cv", 
+                              number = 10) #-10 fold cross validation to find best cv
+# define grid search for cp (100 values)
+cp_grid <- expand.grid(cp = seq(0.0001, 0.1, length.out = 100))
+
+# train classification tree with tuning
+tree_model <- train(Efficiency ~ ., 
+                    data = train,
+                    method = "rpart",
+                    trControl = train_control,
+                    tuneGrid = cp_grid)
+
+plot(tree_model)
+```
+
+
+```{r}
+#print the best model
+print(tree_model$bestTune) #0.01019091
+```
+
+### Examine the performance of the train data 
+```{r}
+prediction <- predict(tree_model, train, type = "raw")
+conf_matrix <- confusionMatrix(prediction, 
+                               as.factor(train$Efficiency),
+                               positive = "True")
+print(conf_matrix)
+
+table(prediction, train$Efficiency)
+```
+
+```{r}
+# Accuracy, Sensitivity, Specificity
+accuracy <- conf_matrix$overall["Accuracy"]
+sensitivity <- conf_matrix$byClass["Sensitivity"]
+specificity <- conf_matrix$byClass["Specificity"]
+
+#print
+print(paste("Accuracy:", accuracy))
+print(paste("Sensitivity:", sensitivity))  # True Positive Rate
+print(paste("Specificity:", specificity))  # True Negative Rate
+
+#tibble (with the decimal round up to 3)
+performance_train<- tibble(
+  metric = c("Accuracy", "Sensitivity", "Specificity"),
+  value = c(round(accuracy, 3), round(sensitivity, 3), round(specificity, 3)))
+
+# make the table of the result
+performance_train %>% 
+  gt()
+```
+### Examine the performance of the test data 
+```{r}
+# examine the performance of the test data 
+predictions <- predict(tree_model, test, type = "raw")  
+conf_matrix_test <- confusionMatrix(predictions,
+                               as.factor(test$Efficiency),
+                               positive = "True")
+print(conf_matrix_test) 
+```
+
+```{r}
+# Accuracy, Sensitivity, Specificity
+accuracy <- conf_matrix_test$overall["Accuracy"]
+sensitivity <- conf_matrix_test$byClass["Sensitivity"]
+specificity <- conf_matrix_test$byClass["Specificity"]
+
+#print
+print(paste("Accuracy:", accuracy))
+print(paste("Sensitivity:", sensitivity))  # True Positive Rate
+print(paste("Specificity:", specificity))  # True Negative Rate
+
+#tibble (with the decimal round up to 3)
+performance_test<- tibble(
+  metric = c("Accuracy", "Sensitivity", "Specificity"),
+  value = c(round(accuracy, 3), round(sensitivity, 3), round(specificity, 3)))
+
+#make the table of the result
+performance_test %>% 
+  gt()
+```
+
+### Visualize/build the tree
+
+```{r}
+tree_model$finalModel
+rpart.plot(tree_model$finalModel,
+           type = 5,
+           branch.lty = 2,
+           cex = 0.5,
+           family = "Times New Roman",
+           main = "Decision Tree for Efficiency (n = 1232)")
+
+# manual cp
+model <- rpart(Efficiency~ ., data = train, cp = 0.011)
+rpart.plot(model,
+           family = "Times New Roman",
+           main = "Decision Tree for Efficiency (n = 1232)")
+
+tree_model$finalModel$obsLevels
+table(predict(tree_model, train, type = "raw"), train$Efficiency)
+
+
+```
+```{r}
+tree_model$finalModel
+model <- rpart(Efficiency ~ ., data = train, cp = 0.011)
+
+rpart.plot(model,
+           # Increase overall text size
+           cex = 1.2,
+           # Add title with Times New Roman font
+           main = "Decision Tree for Efficiency",
+           # Change split labels
+           split.font = 1,
+           # Add label for class
+           extra = 104,
+           # Custom yes/no labels at splits
+           yesno = 2,
+           # Use Times New Roman for title
+           mar = c(0, 0, 3, 0),  # Add margin for title
+           family = "Times New Roman")
+
+# Add legend at the bottom
+legend("bottom", 
+       legend = c("True = Efficient", "False = Inefficient"),
+       bty = "n", 
+       cex = 1.1,
+       text.font = 3,
+       horiz = TRUE,
+       family = "Times New Roman")
+
+# Check the model performance
+table(predict(model, train, type = "raw"), train$Efficiency)
+```
+
+```{r}
+# generate prediction probabilities (not just classes)
+tree_probs <- predict(tree_model, test, type = "prob")[,"True"]
+
+# calculate roc-auc
+tree_roc <- roc(response = test$Efficiency, predictor = tree_probs)
+tree_auc <- auc(tree_roc)
+
+# plot roc
+plot(tree_roc, main = paste("Decision Tree ROC Curve (AUC =", round(tree_auc, 3), ")"))
+
+# precision, recall, f1
+precision <- posPredValue(predictions, test$Efficiency, positive = "True")
+recall <- sensitivity  # Recall is the same as sensitivity
+f1_score <- 2 * (precision * recall) / (precision + recall)
+
+# create table
+full_metrics_dt <- tibble(
+  Metric = c("Accuracy", "Sensitivity/Recall", "Specificity", "Precision", "F1 Score", "AUC"),
+  Value = c(round(accuracy, 3), round(sensitivity, 3), round(specificity, 3), 
+           round(precision, 3), round(f1_score, 3), round(tree_auc, 3))
+)
+
+# create_table
+full_metrics_dt %>% gt()
+print(full_metrics_dt)
+
+# Analyze misclassifications
+misclassified_dt <- test[predictions != test$Efficiency, ]
+cat("Number of misclassified instances:", nrow(misclassified_dt), 
+    "out of", nrow(test), 
+    "(", round(nrow(misclassified_dt)/nrow(test)*100, 1), "%)\n")
+```
+
+
+### Feature Importance
+```{r}
+# extract variable importance
+importance <- tree_model$finalModel$variable.importance
+importance_df <- data.frame(Feature = names(importance), Importance = importance)
+
+importance_df <- importance_df[order(importance_df$Importance, decreasing = TRUE), ]
+
+# only top 15 features
+top15_importance <- head(importance_df, 15)
+
+print(top15_importance)
+
+ggplot(top15_importance, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity", fill = "darkgray") +
+  coord_flip() +
+  labs(title = "Top 15 Features by Importance in Decision Tree",
+       x = "Feature",
+       y = "Importance") +
+  theme_minimal() +
+  theme(text = element_text(family = "Times New Roman"),
+        plot.title = element_text(family = "Times New Roman", face = "bold"),
+        axis.title = element_text(family = "Times New Roman"),
+        axis.text = element_text(family = "Times New Roman"))
+```
+
+
+
+# Random Forest
+```{r}
+set.seed(1234)
+
+# define tuning grid
+tune_grid <- expand.grid(
+  mtry = c(2, 4, 6, 8, 10, 12),
+  #mtry : feature subset (how many variables will be used for each split)
+  min.node.size = c(1, 2, 3),
+  #min.node.size : minimum number of observations in the terminal nodes
+  #1: split the data even until one sample left (overfitting)
+  splitrule = "gini")
+  #splitrule : the criterion for splitting the data
+
+# Define train control with 10-fold cross-validation
+train_control <- trainControl(
+  method = "cv",
+  number = 10,
+  classProbs = TRUE,
+  verboseIter = TRUE)
+
+# train the random forest model using ranger
+rf_model <- train(
+  Efficiency ~ ., 
+  data = train, 
+  method = "ranger",
+  trControl = train_control, 
+  tuneGrid = tune_grid,
+  importance = "impurity")
+
+print(rf_model)
+
+accuracy_results <- rf_model$results %>%
+  dplyr::select(mtry, min.node.size, Accuracy)
+vip(rf_model)
+```
+```{r}
+print(rf_model$bestTune)
+```
+
+
+### examine the performance of the train data
+
+```{r}
+# Make predictions on training data
+train_preds <- predict(rf_model, train)
+train_probs <- predict(rf_model, train, type = "prob")
+
+# Confusion matrix for training data
+train_cm <- confusionMatrix(train_preds, train$Efficiency, positive = "True")
+print("Training Data Performance:")
+print(train_cm)
+
+# Extract training metrics
+train_accuracy <- train_cm$overall["Accuracy"]
+train_sensitivity <- train_cm$byClass["Sensitivity"]
+train_specificity <- train_cm$byClass["Specificity"]
+train_precision <- train_cm$byClass["Pos Pred Value"]
+train_f1 <- train_cm$byClass["F1"]
+train_kappa <- train_cm$overall["Kappa"]
+
+# ROC for training data
+train_roc <- roc(response = train$Efficiency, predictor = train_probs[,"True"])
+train_auc <- auc(train_roc)
+
+# Display training metrics
+train_metrics <- tibble(
+  Metric = c("Accuracy", "Sensitivity/Recall", "Specificity", 
+             "Precision", "F1 Score", "Kappa", "AUC"),
+  Value = c(round(train_accuracy, 3), 
+           round(train_sensitivity, 3),
+           round(train_specificity, 3),
+           round(train_precision, 3),
+           round(train_f1, 3),
+           round(train_kappa, 3),
+           round(train_auc, 3))
+)
+
+print("Training Performance Metrics:")
+print(train_metrics)
+```
+
+
+### examine performance on test data
+```{r}
+# Make predictions on test data
+test_preds <- predict(rf_model, test)
+test_probs <- predict(rf_model, test, type = "prob")
+
+# Confusion matrix for test data
+test_cm <- confusionMatrix(test_preds, test$Efficiency, positive = "True")
+print("Test Data Performance:")
+print(test_cm)
+
+# Extract test metrics
+test_accuracy <- test_cm$overall["Accuracy"]
+test_sensitivity <- test_cm$byClass["Sensitivity"]
+test_specificity <- test_cm$byClass["Specificity"]
+test_precision <- test_cm$byClass["Pos Pred Value"]
+test_f1 <- test_cm$byClass["F1"]
+test_kappa <- test_cm$overall["Kappa"]
+
+# ROC for test data
+test_roc <- roc(response = test$Efficiency, predictor = test_probs[,"True"])
+test_auc <- auc(test_roc)
+
+# Display test metrics
+test_metrics_rf <- tibble(
+  Metric = c("Accuracy", "Sensitivity/Recall", "Specificity", 
+             "Precision", "F1 Score", "Kappa", "AUC"),
+  Value = c(round(test_accuracy, 3), 
+           round(test_sensitivity, 3),
+           round(test_specificity, 3),
+           round(test_precision, 3),
+           round(test_f1, 3),
+           round(test_kappa, 3),
+           round(test_auc, 3))
+)
+
+print("Test Performance Metrics:")
+test_metrics_rf %>% gt()
+
+# Analyze misclassifications
+misclassified_rf <- test[test_preds != test$Efficiency, ]
+cat("Number of misclassified instances:", nrow(misclassified_rf), 
+    "out of", nrow(test), 
+    "(", round(nrow(misclassified_rf)/nrow(test)*100, 1), "%)\n")
+
+```
+
+```{r}
+plot(test_roc, main = paste("Random Forest ROC Curve (AUC =", round(test_auc, 3), ")"),
+     col = "blue", lwd = 2)
+
+```
+### Feature Importance
+```{r}
+# Extract variable importance from random forest model
+# Note: For ranger through caret, we need to use varImp()
+rf_importance <- varImp(rf_model)
+
+# Convert to the same format as your decision tree code
+importance_df <- data.frame(
+  Feature = rownames(rf_importance$importance),
+  Importance = rf_importance$importance$Overall
+)
+
+# Sort by importance
+importance_df <- importance_df[order(importance_df$Importance, decreasing = TRUE), ]
+
+# Get only top 15 features
+top15_importance <- head(importance_df, 15)
+
+# Print the top 15 features table
+print(top15_importance)
+
+# Create plot with top 15 features and Times New Roman font
+ggplot(top15_importance, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity", fill = "darkgray") +
+  coord_flip() +
+  labs(title = "Top 15 Features by Importance in Random Forest",
+       x = "Feature",
+       y = "Importance") +
+  theme_minimal() +
+  theme(text = element_text(family = "Times New Roman"),
+        plot.title = element_text(family = "Times New Roman", face = "bold"),
+        axis.title = element_text(family = "Times New Roman"),
+        axis.text = element_text(family = "Times New Roman"))
+```
+# XGBoost
+
+```{r}
+set.seed
+xgb_grid <- expand.grid(
+  nrounds = c(50, 100),
+  max_depth = c(3, 6),
+  eta = c(0.1, 0.3),
+  gamma = c(0, 0.1),
+  colsample_bytree = c(0.7, 1),
+  min_child_weight = c(1, 3),
+  subsample = c(0.8, 1)
+)
+
+# Define cross-validation settings
+train_control <- trainControl(
+  method = "cv", 
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  verboseIter = TRUE,
+  allowParallel = TRUE
+)
+
+# Train XGBoost model
+xgb_model <- train(
+  Efficiency ~ ., 
+  data = train,
+  method = "xgbTree",
+  metric = "ROC",
+  trControl = train_control,
+  tuneGrid = xgb_grid,
+  verbosity = 0
+)
+
+# Print model summary and best parameters
+print(xgb_model)
+print(xgb_model$bestTune)
+```
+
+
+### examine performance on test data
+```{r}
+
+test_preds <- predict(xgb_model, test)
+test_probs <- predict(xgb_model, test, type = "prob")
+
+
+test_cm <- confusionMatrix(test_preds, test$Efficiency, positive = "True")
+print("Test Data Performance:")
+print(test_cm)
+
+
+test_accuracy <- test_cm$overall["Accuracy"]
+test_sensitivity <- test_cm$byClass["Sensitivity"]
+test_specificity <- test_cm$byClass["Specificity"]
+test_precision <- test_cm$byClass["Pos Pred Value"]
+test_f1 <- test_cm$byClass["F1"]
+test_kappa <- test_cm$overall["Kappa"]
+
+# ROC for test data
+test_roc <- roc(response = test$Efficiency, predictor = test_probs[,"True"])
+test_auc <- auc(test_roc)
+
+
+test_metrics_xgb <- tibble(
+  Metric = c("Accuracy", "Sensitivity/Recall", "Specificity", 
+             "Precision", "F1 Score", "Kappa", "AUC"),
+  Value = c(round(test_accuracy, 3), 
+           round(test_sensitivity, 3),
+           round(test_specificity, 3),
+           round(test_precision, 3),
+           round(test_f1, 3),
+           round(test_kappa, 3),
+           round(test_auc, 3))
+)
+
+print("XGBoost Test Performance Metrics:")
+test_metrics_xgb %>% gt()
+
+misclassified_xgb <- test[test_preds != test$Efficiency, ]
+cat("Number of misclassified instances:", nrow(misclassified_xgb), 
+    "out of", nrow(test), 
+    "(", round(nrow(misclassified_xgb)/nrow(test)*100, 1), "%)\n")
+```
+
+```{r}
+plot(test_roc, main = paste("XGBoost ROC Curve (AUC =", round(test_auc, 3), ")"),
+     col = "green", lwd = 2)
+```
+# XGBoost feature importance
+```{r}
+xgb_importance <- varImp(xgb_model)
+
+importance_df <- data.frame(
+  Feature = rownames(xgb_importance$importance),
+  Importance = xgb_importance$importance$Overall
+)
+
+importance_df <- importance_df[order(importance_df$Importance, decreasing = TRUE), ]
+top15_importance <- head(importance_df, 15)
+
+print(top15_importance)
+
+ggplot(top15_importance, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity", fill = "darkgray") +
+  coord_flip() +
+  labs(title = "Top 15 Features by Importance in XGBoost",
+       x = "Feature",
+       y = "Importance") +
+  theme_minimal() +
+  theme(text = element_text(family = "Times New Roman"),
+        plot.title = element_text(family = "Times New Roman", face = "bold"),
+        axis.title = element_text(family = "Times New Roman"),
+        axis.text = element_text(family = "Times New Roman"))
+```
+
+
+# Full Metrics Comparison
+```{r}
+# Extract common metrics for comparison
+common_metrics <- c("Accuracy", "Sensitivity/Recall", "Specificity", "AUC")
+
+comparison <- bind_rows(
+  tibble(Model = "Decision Tree", Metric = common_metrics, Value = full_metrics_dt$Value[match(common_metrics, full_metrics_dt$Metric)]),
+  tibble(Model = "Random Forest", Metric = common_metrics, Value = test_metrics_rf$Value[match(common_metrics, test_metrics$Metric)]),
+  tibble(Model = "XGBoost", Metric = common_metrics, Value = test_metrics_xgb$Value[match(common_metrics, test_metrics_xgb$Metric)])
+) %>%
+  pivot_wider(names_from = Model, values_from = Value)
+
+comparison %>%
+  gt() %>%
+  tab_header(title = "Model Performance Comparison") %>%
+  fmt_number(columns = c("Decision Tree", "Random Forest", "XGBoost"), decimals = 3)
+```

@@ -1,0 +1,1293 @@
+---
+title: "Math or Mouse (Pt 2)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(lubridate)
+library(ltm)
+library(ggplot2)
+library(corrplot)
+library(patchwork)
+library(tidytext)
+library(FactoMineR)
+library(factoextra)
+library(gridExtra)
+library(mclust)
+library(ggrepel)
+library(reshape2)
+library(viridis)
+library(caret)
+library(dplyr)
+```
+
+# ProcessingData
+
+```{r data}
+train<-read.csv("NAEP 2018 Coding Mining Contest Data/data_a_train.csv")
+data_train_label <- read.csv("NAEP 2018 Coding Mining Contest Data/data_train_label.csv")
+test_hidden <- read.csv("NAEP 2018 Coding Mining Contest Data/data_a_hidden_30.csv")
+test_hidden_label <-read.csv("NAEP 2018 Coding Mining Contest Data/hidden_label.csv")
+```
+
+```{r data glimpse}
+glimpse(train)
+glimpse(data_train_label)
+glimpse(test_hidden)
+glimpse(test_hidden_label)
+
+count(train, STUDENTID)
+count(test_hidden, STUDENTID)
+```
+
+```{r data merge}
+df.train <- train %>% 
+ full_join(data_train_label, by = "STUDENTID")
+
+df.test <- test_hidden %>% 
+ inner_join(test_hidden_label, by = "STUDENTID")
+
+# mutate the variable name 
+df.train<- df.train %>% 
+  rename("Efficiency" = EfficientlyCompletedBlockB)
+glimpse(df.train)
+
+# the total number of STUDNETID variable
+length(unique(df.train$STUDENTID))
+
+df.test <- df.test %>% 
+  rename("Efficiency" = EfficientlyCompletedBlockB)
+glimpse(df.test)
+
+length(unique(df.test$STUDENTID))
+```
+
+```{r save files as csv}
+write.csv(df.train, "dftrain.csv", row.names = FALSE)
+write.csv(df.test, "dftest.csv", row.names = FALSE)
+```
+
+# Read Data
+
+```{r}
+df.train <- read.csv("dftrain.csv")
+df.test <- read.csv("dftest.csv")
+```
+
+```{r}
+length(unique(df.test$STUDENTID))
+```
+
+```{r data glimpse}
+#scavenger hunt for data_train
+count(df.train, AccessionNumber) # total 24 items 
+count(df.train, ItemType) # total 10 items types (but I think we may need further explanation)
+count(df.train, Observable) # total 42 differnt observable items
+count(df.train, Efficiency) 
+
+df.efficiency.train <- df.train %>%
+  group_by(STUDENTID) %>%
+  summarise(Efficiency = first(Efficiency))
+count(df.efficiency.train, Efficiency) #488: False #744 True
+
+```
+
+
+## Process Timestamp
+
+```{r}
+df.train <- df.train %>%
+  mutate(EventTime = ymd_hms(EventTime))
+
+df.test <- df.test %>%
+  mutate(EventTime = ymd_hms(EventTime))
+```
+
+## RAIS
+
+### Overall Relative Action Intensity Score (RAIS)
+
+```{r}
+calculate_rais <- function(data) {
+  # count actions per student-item combination
+  student_item_actions <- data %>%
+    group_by(STUDENTID, AccessionNumber) %>%
+    summarise(
+      action_count = n(),
+      .groups = "drop")
+  
+  # calculate the average actions per item across all students (omly for training data)
+  return(student_item_actions)
+}
+
+# student-item actions for both datasets
+train_student_item_actions <- calculate_rais(df.train)
+test_student_item_actions <- calculate_rais(df.test)
+
+# average actions per item from training data
+avg_actions_per_item <- df.train %>%
+  group_by(AccessionNumber) %>%
+  summarise(
+    total_actions = n(),
+    unique_students = n_distinct(STUDENTID),
+    avg_actions = total_actions / unique_students,
+    .groups = "drop"
+  )
+
+# standardize to both datasets using training parameters
+standardize_actions <- function(student_item_data, avg_actions_data) {
+  student_item_data %>%
+    left_join(avg_actions_data, by = "AccessionNumber") %>%
+    mutate(
+      RAIS_score = action_count / avg_actions
+    )
+}
+
+train_standardized <- standardize_actions(train_student_item_actions, avg_actions_per_item)
+test_standardized <- standardize_actions(test_student_item_actions, avg_actions_per_item)
+
+# summarize RAIS scores by student
+train_student_rais <- train_standardized %>%
+  group_by(STUDENTID) %>%
+  summarise(
+    mean_RAIS_overall = if(all(is.na(RAIS_score))) NA_real_ else mean(RAIS_score, na.rm = TRUE)
+  )
+
+test_student_rais <- test_standardized %>%
+  group_by(STUDENTID) %>%
+  summarise(
+    mean_RAIS_overall = if(all(is.na(RAIS_score))) NA_real_ else mean(RAIS_score, na.rm = TRUE)
+  )
+```
+
+
+```{r}
+# check for NAs
+sum(is.na(train_student_rais$mean_RAIS))
+sum(is.na(test_student_rais$mean_RAIS))
+```
+
+### RAIS by Initial PCA Dimensions
+
+```{r}
+# Dim 1. Problem-Solving Support Actions - optional tools to help solve problems
+problem_solving_support_actions <- c(
+  # calculation tools
+  "Open Calculator", "Close Calculator", "Move Calculator", "Calculator Buffer",
+  
+  # visual thinking tools
+  "Scratchwork Mode On", "Scratchwork Mode Off", 
+  "Draw", "Scratchwork Draw Mode On",
+  "Scratchwork Erase Mode On", "Erase",
+  "Scratchwork Highlight Mode On", "Highlight",
+  "Clear Scratchwork"
+)
+
+# Dim 2. Open Response Actions
+open_response_actions <- c(
+  "Receive Focus", "Lose Focus",
+    # equation tools
+  "Open Equation Editor", "Close Equation Editor", "Equation Editor Button"
+)
+
+# Dim 3. Navigation Actions - moving between problems
+navigation_actions <- c(
+  "Next", "Back",
+  "Enter Item", "Exit Item",
+  "Click Progress Navigator"
+)
+
+# Dim 4. UI Interaction Actions - interface adjustments not directly related to problem-solving
+ui_interaction_actions <- c(
+  "Change Theme",
+  "Hide Timer", "Show Timer",
+  "Increase Zoom", "Decrease Zoom",
+  "TextToSpeech",
+  "Vertical Item Scroll", "Horizontal Item Scroll"
+)
+
+# Remaining Dimension: Essential Answer Actions - directly required to submit an answer
+essential_answer_actions <- c(
+  "Click Choice",        # selecting an MCQ answer
+  "Math Keypress",       # typing numerical answers
+  "DropChoice",          # placing items in matching questions
+  "First Text Change",   # beginning to input text
+  "Last Text Change",     # completing text input
+  "Clear Answer",
+  "Eliminate Choice"
+)
+```
+
+```{r}
+# categorize actions by dimension
+categorize_action <- function(action) {
+  if(action %in% problem_solving_support_actions) {
+    return("problem_solving")
+  } else if(action %in% open_response_actions) {
+    return("open_response")
+  } else if(action %in% navigation_actions) {
+    return("navigation")
+  } else if(action %in% ui_interaction_actions) {
+    return("ui_interaction")
+  } else if(action %in% essential_answer_actions) {
+    return("essential_answer")
+  } else {
+    return("other")
+  }
+}
+
+# calculate RAIS for a specific dimension
+calculate_dimension_rais <- function(data, dimension_actions) {
+  # Filter data for the specific dimension
+  dimension_data <- data %>%
+    filter(Observable %in% dimension_actions)
+  
+  # count actions per student-item combination for this dimension
+  student_item_actions <- dimension_data %>%
+    group_by(STUDENTID, AccessionNumber) %>%
+    summarise(
+      action_count = n(),
+      .groups = "drop")
+  
+  return(student_item_actions)
+}
+
+# average actions per item for each dimension (from training data only)
+calculate_avg_actions_per_dimension <- function(data, dimension_actions) {
+  dimension_data <- data %>%
+    filter(Observable %in% dimension_actions)
+  
+  avg_actions <- dimension_data %>%
+    group_by(AccessionNumber) %>%
+    summarise(
+      total_actions = n(),
+      unique_students = n_distinct(STUDENTID),
+      avg_actions = total_actions / unique_students,
+      .groups = "drop"
+    )
+  
+  return(avg_actions)
+}
+
+# standardize to both datasets using training parameters
+standardize_actions <- function(student_item_data, avg_actions_data) {
+  student_item_data %>%
+    left_join(avg_actions_data, by = "AccessionNumber") %>%
+    mutate(
+      RAIS_score = action_count / avg_actions
+    )
+}
+
+# get RAIS scores for all dimensions
+calculate_all_dimension_rais <- function(train_data, test_data) {
+  # List of dimensions and their actions
+  dimensions <- list(
+    problem_solving = problem_solving_support_actions,
+    open_response = open_response_actions,
+    navigation = navigation_actions,
+    ui_interaction = ui_interaction_actions,
+    essential_answer = essential_answer_actions
+  )
+  
+  # initialize list
+  train_results <- list()
+  test_results <- list()
+  
+  # process each dimension
+  for(dim_name in names(dimensions)) {
+    dim_actions <- dimensions[[dim_name]]
+    
+    # student-item actions for this dimension
+    train_student_item_actions <- calculate_dimension_rais(train_data, dim_actions)
+    test_student_item_actions <- calculate_dimension_rais(test_data, dim_actions)
+    
+    # average actions from training data only
+    avg_actions_per_item <- calculate_avg_actions_per_dimension(train_data, dim_actions)
+    
+    # standardize both datasets
+    train_standardized <- standardize_actions(train_student_item_actions, avg_actions_per_item)
+    test_standardized <- standardize_actions(test_student_item_actions, avg_actions_per_item)
+    
+    # summarize RAIS scores by student
+    train_student_rais <- train_standardized %>%
+      group_by(STUDENTID) %>%
+      summarise(
+        !!paste0("mean_RAIS_", dim_name) := if(all(is.na(RAIS_score))) NA_real_ else mean(RAIS_score, na.rm = TRUE)
+      )
+    
+    test_student_rais <- test_standardized %>%
+      group_by(STUDENTID) %>%
+      summarise(
+        !!paste0("mean_RAIS_", dim_name) := if(all(is.na(RAIS_score))) NA_real_ else mean(RAIS_score, na.rm = TRUE)
+      )
+    
+    train_results[[dim_name]] <- train_student_rais
+    test_results[[dim_name]] <- test_student_rais
+  }
+  
+  # combine all dimension results
+  train_combined <- Reduce(function(x, y) full_join(x, y, by = "STUDENTID"), train_results)
+  test_combined <- Reduce(function(x, y) full_join(x, y, by = "STUDENTID"), test_results)
+  
+  return(list(train = train_combined, test = test_combined))
+}
+
+dimension_rais_results <- calculate_all_dimension_rais(df.train, df.test)
+
+train_dimension_rais <- dimension_rais_results$train
+test_dimension_rais <- dimension_rais_results$test
+```
+
+```{r}
+# impute missing RAIS values
+
+train_dimension_rais <- train_dimension_rais %>%
+  mutate(
+    # replace NAs with 0 for each dimension's RAIS
+    mean_RAIS_problem_solving = ifelse(is.na(mean_RAIS_problem_solving), 0, mean_RAIS_problem_solving),
+    mean_RAIS_open_response = ifelse(is.na(mean_RAIS_open_response), 0, mean_RAIS_open_response),
+    mean_RAIS_ui_interaction = ifelse(is.na(mean_RAIS_ui_interaction), 0, mean_RAIS_ui_interaction),
+    mean_RAIS_navigation = ifelse(is.na(mean_RAIS_navigation), 0, mean_RAIS_navigation),
+    mean_RAIS_essential_answer = ifelse(is.na(mean_RAIS_essential_answer), 0, mean_RAIS_essential_answer)
+  )
+
+test_dimension_rais <- test_dimension_rais %>%
+  mutate(
+    # replace NAs with 0 for each dimension's RAIS
+    mean_RAIS_problem_solving = ifelse(is.na(mean_RAIS_problem_solving), 0, mean_RAIS_problem_solving),
+    mean_RAIS_open_response = ifelse(is.na(mean_RAIS_open_response), 0, mean_RAIS_open_response),
+    mean_RAIS_ui_interaction = ifelse(is.na(mean_RAIS_ui_interaction), 0, mean_RAIS_ui_interaction),
+    mean_RAIS_navigation = ifelse(is.na(mean_RAIS_navigation), 0, mean_RAIS_navigation),
+    mean_RAIS_essential_answer = ifelse(is.na(mean_RAIS_essential_answer), 0, mean_RAIS_essential_answer)
+  )
+
+df.train.features <- df.train %>%
+  distinct(STUDENTID) %>%
+  left_join(train_dimension_rais, by = "STUDENTID")
+
+df.test.features <- df.test %>%
+  distinct(STUDENTID) %>%
+  left_join(test_dimension_rais, by = "STUDENTID")
+```
+
+
+## Time Management
+
+### Time spent per question
+
+```{r}
+# calculate time per question
+calculate_time_per_question <- function(data) {
+  # For each student and question, calculate the time spent
+  time_per_question <- data %>%
+    group_by(STUDENTID, AccessionNumber) %>%
+    summarise(
+      start_time = min(EventTime),
+      end_time = max(EventTime),
+      time_spent = as.numeric(difftime(max(EventTime), min(EventTime), units = "secs")),
+      .groups = "drop"
+    )
+  
+  return(time_per_question)
+}
+
+
+train_time_per_question <- calculate_time_per_question(df.train)
+test_time_per_question <- calculate_time_per_question(df.test)
+
+# calculate student-level temporal metrics
+temporal_features <- function(time_per_question_data) {
+  student_temporal <- time_per_question_data %>%
+    group_by(STUDENTID) %>%
+    summarise(
+      avg_time_per_question = mean(time_spent, na.rm = TRUE),
+      time_per_question_variability = sd(time_spent, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  return(student_temporal)
+}
+
+train_temporal_features <- temporal_features(train_time_per_question)
+test_temporal_features <- temporal_features(test_time_per_question)
+```
+
+
+### Time Action Categories
+
+```{r}
+calculate_action_time_features <- function(data) {
+  action_categories <- list(
+    "essential_answer" = essential_answer_actions,
+    "problem_solving" = problem_solving_support_actions,
+    "open_response" = open_response_actions,
+    "navigation" = navigation_actions,
+    "ui_interaction" = ui_interaction_actions
+  )
+  
+  # total test time per student
+  total_test_time <- data %>%
+    group_by(STUDENTID) %>%
+    summarise(
+      total_time = as.numeric(difftime(max(EventTime), min(EventTime), units = "secs")),
+      .groups = "drop"
+    )
+  
+  missing_times <- total_test_time %>% 
+    filter(is.na(total_time))
+  
+  if(nrow(missing_times) > 0) {
+    # trying different approach for student with missing data
+    for(i in 1:nrow(missing_times)) {
+      student_id <- missing_times$STUDENTID[i]
+      student_data <- data %>% filter(STUDENTID == student_id)
+      
+      if(nrow(student_data) > 0) {
+        times <- student_data$EventTime
+        start_time <- min(times, na.rm = TRUE)
+        end_time <- max(times, na.rm = TRUE)
+        
+        total_test_time <- total_test_time %>%
+          mutate(
+            total_time = ifelse(
+              STUDENTID == student_id, 
+              as.numeric(difftime(end_time, start_time, units = "secs")),
+              total_time
+            )
+          )
+        
+        cat("Fixed time data for student:", student_id, "\n")
+      }
+    }
+  }
+
+  results <- data.frame(STUDENTID = unique(data$STUDENTID))
+  
+  # process each action category
+  for (category_name in names(action_categories)) {
+    cat_actions <- action_categories[[category_name]]
+    
+    # filter actions in this category and calculate time hiatuses
+    cat_time <- data %>%
+      filter(Observable %in% cat_actions) %>%
+      arrange(STUDENTID, EventTime) %>%
+      group_by(STUDENTID) %>%
+      mutate(
+        next_time = lead(EventTime),
+        time_hiatus = as.numeric(difftime(next_time, EventTime, units = "secs")),
+        # cap extreme hiatuses at 30 seconds to avoid outliers
+        # distinguish action sequences
+        time_hiatus = pmin(time_hiatus, 30, na.rm = TRUE)
+      ) %>%
+      summarise(
+        category_time = sum(time_hiatus, na.rm = TRUE),
+        avg_interval_per_action = mean(time_hiatus, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    # add to results
+    results <- results %>%
+      left_join(cat_time, by = "STUDENTID") %>%
+      rename(
+        !!paste0(category_name, "_time") := category_time,
+        !!paste0(category_name, "_avg_interval") := avg_interval_per_action
+      )
+  }
+  
+  # join with total test time and calculate proportions
+  results_with_proportions <- results %>%
+    left_join(total_test_time, by = "STUDENTID") %>%
+    mutate(
+      # proportions action category time to total time
+      essential_answer_prop = essential_answer_time / total_time,
+      problem_solving_prop = problem_solving_time / total_time,
+      open_response_prop = open_response_time / total_time,
+      navigation_prop = navigation_time / total_time,
+      ui_interaction_prop = ui_interaction_time / total_time,
+      
+      # ratio of action category to essential answer time
+      problem_solving_to_answer_ratio = problem_solving_time / essential_answer_time,
+      navigation_to_answer_ratio = navigation_time / essential_answer_time,
+      open_response_to_answer_ratio = open_response_time / essential_answer_time,
+      ui_interaction_to_answer_ratio = ui_interaction_time  / essential_answer_time,
+            
+    )
+  
+  # handle NAs
+  results_with_proportions <- results_with_proportions %>%
+    mutate(across(where(is.numeric), ~ifelse(is.na(.), 0, .)))
+  
+  return(results_with_proportions)
+}
+
+train_action_time <- calculate_action_time_features(df.train)
+test_action_time <- calculate_action_time_features(df.test)
+```
+
+
+## Hiatus
+
+```{r}
+
+analyze_hiatus <- function(data) {
+  # compute time hiatuses between consecutive actions
+  hiatus_data <- data %>%
+    arrange(STUDENTID, EventTime) %>%
+    group_by(STUDENTID) %>%
+    mutate(
+      hiatus = as.numeric(difftime(EventTime, lag(EventTime), units = "secs"))
+    ) %>%
+    filter(!is.na(hiatus)) %>%
+    ungroup()
+  
+  # calculate percentile cutoffs for hiatus
+  hiatus_percentiles <- hiatus_data %>%
+    summarise(
+      p10 = quantile(hiatus, 0.10, na.rm = TRUE),
+      p25 = quantile(hiatus, 0.25, na.rm = TRUE),
+      p75 = quantile(hiatus, 0.75, na.rm = TRUE),
+      p90 = quantile(hiatus, 0.90, na.rm = TRUE)
+    )
+  
+  # print the percentile values in seconds
+  cat("Hiatus percentile thresholds in seconds:\n")
+  cat("Very rapid (below 10th percentile): <", round(hiatus_percentiles$p10, 2), "seconds\n")
+  cat("Rapid (10th to 25th percentile): ", round(hiatus_percentiles$p10, 2), "-", round(hiatus_percentiles$p25, 2), "seconds\n")
+  cat("Normal (25th to 75th percentile): ", round(hiatus_percentiles$p25, 2), "-", round(hiatus_percentiles$p75, 2), "seconds\n")
+  cat("Deliberate (75th to 90th percentile): ", round(hiatus_percentiles$p75, 2), "-", round(hiatus_percentiles$p90, 2), "seconds\n")
+  cat("Extended (above 90th percentile): >", round(hiatus_percentiles$p90, 2), "seconds\n")
+  
+  # calculate overall hiatus statistics
+  hiatus_stats <- hiatus_data %>%
+    summarise(
+      min_hiatus = min(hiatus, na.rm = TRUE),
+      q1_hiatus = quantile(hiatus, 0.25, na.rm = TRUE),
+      median_hiatus = median(hiatus, na.rm = TRUE),
+      q3_hiatus = quantile(hiatus, 0.75, na.rm = TRUE),
+      max_hiatus = max(hiatus, na.rm = TRUE),
+      mean_hiatus = mean(hiatus, na.rm = TRUE),
+      sd_hiatus = sd(hiatus, na.rm = TRUE)
+    )
+  
+  # create histogram
+  hiatus_hist <- ggplot(hiatus_data, aes(x = hiatus)) +
+    geom_histogram(bins = 50, fill = "gray", color = "white") +
+    scale_x_log10() +  # log scale to handle extreme values
+    labs(
+      title = "Distribution of Time Hiatus Between Actions",
+      subtitle = paste0("IQR: ", round(hiatus_stats$q1_hiatus, 2), " to ", round(hiatus_stats$q3_hiatus, 2), " seconds"),
+      x = "Time Between Actions (seconds, log scale)",
+      y = "Count"
+    ) +
+    theme_minimal() +
+    geom_vline(xintercept = hiatus_percentiles$p10, linetype = "dashed", color = "blue", alpha = 1) +
+    geom_vline(xintercept = hiatus_percentiles$p25, linetype = "dashed", color = "blue", alpha = 1) +
+    geom_vline(xintercept = hiatus_percentiles$p75, linetype = "dashed", color = "blue", alpha = 1) +
+    geom_vline(xintercept = hiatus_percentiles$p90, linetype = "dashed", color = "blue", alpha = 1) +
+    annotate("text", x = hiatus_percentiles$p10/2, y = Inf, label = "Very rapid", vjust = 2, hjust = 0.5, size = 3) +
+    annotate("text", x = sqrt(hiatus_percentiles$p10 * hiatus_percentiles$p25), y = Inf, label = "Rapid", vjust = 2, hjust = 0.5, size = 3) +
+    annotate("text", x = sqrt(hiatus_percentiles$p25 * hiatus_percentiles$p75), y = Inf, label = "Normal", vjust = 2, hjust = 0.5, size = 3) +
+    annotate("text", x = sqrt(hiatus_percentiles$p75 * hiatus_percentiles$p90), y = Inf, label = "Deliberate", vjust = 2, hjust = 0.5, size = 3) +
+    annotate("text", x = hiatus_percentiles$p90 * 2, y = Inf, label = "Extended", vjust = 2, hjust = 0.5, size = 3)
+  
+  
+  return(list(
+    stats = hiatus_stats,
+    percentiles = hiatus_percentiles,
+    histogram = hiatus_hist,
+    hiatus_data = hiatus_data
+  ))
+}
+
+# apply to training data
+hiatus_analysis <- analyze_hiatus(df.train)
+
+print(hiatus_analysis$stats)
+print(hiatus_analysis$percentiles)
+
+hiatus_analysis$histogram
+ggsave("hiatus_histogram.png", hiatus_analysis$histogram, width = 10, height = 6)
+
+```
+
+```{r}
+calculate_action_rhythm <- function(data, percentile_cutoffs = NULL) {
+  if (is.null(percentile_cutoffs)) {
+    # compute time hiatuses
+    temp_hiatuses <- data %>%
+      arrange(STUDENTID, EventTime) %>%
+      group_by(STUDENTID) %>%
+      mutate(
+        time_hiatus = as.numeric(difftime(EventTime, lag(EventTime), units = "secs"))
+      ) %>%
+      filter(!is.na(time_hiatus)) %>%
+      ungroup()
+    
+    # calculate percentiles from the data
+    percentile_cutoffs <- temp_hiatuses %>%
+      summarise(
+        p10 = quantile(time_hiatus, 0.10, na.rm = TRUE),
+        p25 = quantile(time_hiatus, 0.25, na.rm = TRUE),
+        p75 = quantile(time_hiatus, 0.75, na.rm = TRUE),
+        p90 = quantile(time_hiatus, 0.90, na.rm = TRUE)
+      )
+  }
+  
+  cat("Using hiatus percentile thresholds in seconds:\n")
+  cat("Very rapid (below 10th percentile): <", round(percentile_cutoffs$p10, 2), "seconds\n")
+  cat("Rapid (10th to 25th percentile): ", round(percentile_cutoffs$p10, 2), "-", round(percentile_cutoffs$p25, 2), "seconds\n")
+  cat("Normal (25th to 75th percentile): ", round(percentile_cutoffs$p25, 2), "-", round(percentile_cutoffs$p75, 2), "seconds\n")
+  cat("Deliberate (75th to 90th percentile): ", round(percentile_cutoffs$p75, 2), "-", round(percentile_cutoffs$p90, 2), "seconds\n")
+  cat("Extended (above 90th percentile): >", round(percentile_cutoffs$p90, 2), "seconds\n")
+  
+  # calculate time hiatuses between consecutive actions
+  action_hiatuses <- data %>%
+    arrange(STUDENTID, EventTime) %>%
+    group_by(STUDENTID) %>%
+    mutate(
+      prev_time = lag(EventTime),
+      time_hiatus = as.numeric(difftime(EventTime, prev_time, units = "secs"))
+    ) %>%
+    filter(!is.na(time_hiatus)) %>% # remove first action per student (no hiatus)
+    ungroup()
+  
+  # median time hiatus for each student
+  median_hiatuses <- action_hiatuses %>%
+    group_by(STUDENTID) %>%
+    summarise(median_hiatus = median(time_hiatus, na.rm = TRUE))
+  
+  # categorize time hiatuses based on percentiles
+  categorized_hiatuses <- action_hiatuses %>%
+    mutate(
+      hiatus_category = case_when(
+        time_hiatus < percentile_cutoffs$p10 ~ "very_rapid_hiatus",
+        time_hiatus < percentile_cutoffs$p25 ~ "rapid_hiatus",
+        time_hiatus < percentile_cutoffs$p75 ~ "normal_hiatus",
+        time_hiatus < percentile_cutoffs$p90 ~ "deliberate_hiatus",
+        TRUE ~ "extended_hiatus"
+      )
+    )
+  
+  all_categories <- c("very_rapid_hiatus", "rapid_hiatus", "normal_hiatus", "deliberate_hiatus", "extended_hiatus")
+  
+  # count by category
+  hiatus_counts <- categorized_hiatuses %>%
+    group_by(STUDENTID, hiatus_category) %>%
+    summarise(count = n(), .groups = "drop")
+  
+  # combine
+  student_ids <- unique(data$STUDENTID)
+  complete_combinations <- expand.grid(
+    STUDENTID = student_ids,
+    hiatus_category = all_categories
+  )
+  
+  # join
+  hiatus_counts_complete <- complete_combinations %>%
+    left_join(hiatus_counts, by = c("STUDENTID", "hiatus_category")) %>%
+    mutate(count = ifelse(is.na(count), 0, count))
+  
+  # convert to wide format and calculate total
+  action_rhythm <- hiatus_counts_complete %>%
+    group_by(STUDENTID) %>%
+    mutate(total = sum(count)) %>%
+    pivot_wider(
+      id_cols = STUDENTID,  # remove total from id_cols
+      names_from = hiatus_category,
+      values_from = count,
+      values_fill = 0
+    )
+  
+  # add percentage columns
+  action_rhythm <- action_rhythm %>%
+    mutate(
+      very_rapid_hiatus_pct = very_rapid_hiatus / sum(c(very_rapid_hiatus, rapid_hiatus, normal_hiatus, deliberate_hiatus, extended_hiatus)),
+      rapid_hiatus_pct = rapid_hiatus / sum(c(very_rapid_hiatus, rapid_hiatus, normal_hiatus, deliberate_hiatus, extended_hiatus)),
+      normal_hiatus_pct = normal_hiatus / sum(c(very_rapid_hiatus, rapid_hiatus, normal_hiatus, deliberate_hiatus, extended_hiatus)),
+      deliberate_hiatus_pct = deliberate_hiatus / sum(c(very_rapid_hiatus, rapid_hiatus, normal_hiatus, deliberate_hiatus, extended_hiatus)),
+      extended_hiatus_pct = extended_hiatus / sum(c(very_rapid_hiatus, rapid_hiatus, normal_hiatus, deliberate_hiatus, extended_hiatus))
+    )
+  
+  # handle 0s
+  action_rhythm <- action_rhythm %>%
+    mutate(across(ends_with("_pct"), ~ifelse(is.nan(.) | is.infinite(.), 0, .)))
+  
+  action_rhythm <- action_rhythm %>%
+  dplyr::select(-very_rapid_hiatus, -rapid_hiatus, -normal_hiatus, -deliberate_hiatus, -extended_hiatus)
+  
+  # join
+  action_rhythm_with_median <- action_rhythm %>%
+    left_join(median_hiatuses, by = "STUDENTID")
+  
+  return(action_rhythm_with_median)
+}
+
+train_action_rhythm <- calculate_action_rhythm(df.train)
+test_action_rhythm <- calculate_action_rhythm(df.test, hiatus_analysis$percentiles)
+```
+
+
+## Answer Timing
+```{r}
+# calculate minimum time it takes the student to input/select an answer upon entering the question
+calculate_first_time_to_answer <- function(data) {
+  question_events <- data %>% 
+    filter(
+      (ItemType == "MCSS" & Observable %in% c("Enter Item", "Click Choice")) |
+      (ItemType %in% c("FillInBlank", "MultipleFillInBlank", "CompositeCR") & 
+         Observable %in% c("Enter Item", "Math Keypress")) |
+      (ItemType == "MatchMS" & Observable %in% c("Enter Item", "DropChoice"))
+    ) %>%
+    mutate(
+      event_type = case_when(
+        Observable == "Enter Item" ~ "entry",
+        Observable == "Click Choice" ~ "answer",
+        Observable == "Math Keypress" ~ "answer",
+        Observable == "DropChoice" ~ "answer",
+        TRUE ~ "other"
+      )
+    )
+  
+  # calculate time to first answer for each question attempt
+  time_to_answer <- question_events %>%
+    arrange(STUDENTID, AccessionNumber, EventTime) %>%
+    group_by(STUDENTID, AccessionNumber) %>%
+    mutate(
+      # find first entry time for this question
+      has_entry = any(event_type == "entry"),
+      entry_time = if_else(has_entry, 
+                           min(EventTime[event_type == "entry"]), 
+                           as.POSIXct(NA))
+    ) %>%
+    filter(
+      event_type == "answer" & !is.na(entry_time) & EventTime > entry_time
+    ) %>%
+    summarise(
+      time_to_first_answer = as.numeric(difftime(min(EventTime), first(entry_time), units = "secs")),
+      .groups = "drop"
+    ) %>%
+    filter(!is.na(time_to_first_answer) & time_to_first_answer > 0)
+  
+  # calculate statistics by student
+  student_answer_stats <- time_to_answer %>%
+    group_by(STUDENTID) %>%
+    summarise(
+      sd_time_to_first_answer = sd(time_to_first_answer, na.rm = TRUE),
+      median_time_to_first_answer = median(time_to_first_answer, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  # handle NAs and Infs
+  all_students <- data.frame(STUDENTID = unique(data$STUDENTID))
+  
+  student_answer_stats <- all_students %>%
+    left_join(student_answer_stats, by = "STUDENTID") %>%
+    mutate(across(where(is.numeric), ~ifelse(is.na(.) | is.infinite(.), 0, .)))
+  
+  return(student_answer_stats)
+}
+
+train_first_answer_times <- calculate_first_time_to_answer(df.train)
+test_first_answer_times <- calculate_first_time_to_answer(df.test)
+```
+
+## Navigation
+
+```{r}
+# calculate navigation features
+calculate_navigation_features <- function(data) {
+  # identify question switches
+  question_switches <- data %>%
+    arrange(STUDENTID, EventTime) %>%
+    group_by(STUDENTID) %>%
+    mutate(
+      prev_question = lag(AccessionNumber),
+      question_switch = (AccessionNumber != prev_question) & !is.na(prev_question),
+      direction = case_when(
+        question_switch & match(AccessionNumber, unique(data$AccessionNumber)) > 
+          match(prev_question, unique(data$AccessionNumber)) ~ "forward",
+        question_switch & match(AccessionNumber, unique(data$AccessionNumber)) < 
+          match(prev_question, unique(data$AccessionNumber)) ~ "backward",
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    filter(question_switch)
+  
+  # summarize navigation patterns per student
+  navigation_features <- question_switches %>%
+    group_by(STUDENTID) %>%
+    summarise(
+      total_switches = n(),
+      forward_switches = sum(direction == "forward", na.rm = TRUE),
+      backward_switches = sum(direction == "backward", na.rm = TRUE),
+      forward_pct = forward_switches / (total_switches + 0.1), # Add 0.1 to avoid division by zero
+      .groups = "drop"
+    )
+  
+  # xalculate unique questions visited and revisit patterns
+  question_visits <- data %>%
+    filter(Observable %in% c("Enter Item", "Exit Item")) %>%
+    arrange(STUDENTID, EventTime) %>%
+    group_by(STUDENTID, AccessionNumber) %>%
+    summarise(
+      visit_count = n() / 2, # divide by 2 because each visit has Enter and Exit
+      .groups = "drop"
+    ) %>%
+    group_by(STUDENTID) %>%
+    summarise(
+      unique_questions = n_distinct(AccessionNumber),
+      avg_revisits = mean(visit_count) - 1, # subtract first visit
+      max_revisits = max(visit_count) - 1,
+      .groups = "drop"
+    )
+  
+  # combine all navigation metrics
+  navigation_combined <- navigation_features %>%
+    full_join(question_visits, by = "STUDENTID")
+  
+  return(navigation_combined)
+}
+
+train_navigation <- calculate_navigation_features(df.train)
+test_navigation <- calculate_navigation_features(df.test)
+```
+
+# Merge Features to Create New Dataset
+```{r}
+# merge for training data
+df.train.features.complete <- df.train %>%
+  distinct(STUDENTID) %>%
+  left_join(train_student_rais, by = "STUDENTID") %>%
+  left_join(train_dimension_rais, by = "STUDENTID") %>%
+  left_join(train_temporal_features, by = "STUDENTID") %>%
+  left_join(train_action_time, by = "STUDENTID") %>%
+  left_join(train_action_rhythm, by = "STUDENTID") %>%
+  left_join(train_first_answer_times, by = "STUDENTID") %>%
+  left_join(train_navigation, by = "STUDENTID") %>%
+  left_join(df.train %>% 
+              dplyr::select(STUDENTID, Efficiency) %>% 
+              distinct(), 
+            by = "STUDENTID")
+```
+
+```{r}
+df.test.features.complete <- df.test %>%
+  distinct(STUDENTID) %>%
+  left_join(test_student_rais, by = "STUDENTID") %>%
+  left_join(test_dimension_rais, by = "STUDENTID") %>%
+  left_join(test_temporal_features, by = "STUDENTID") %>%
+  left_join(test_action_time, by = "STUDENTID") %>%
+  left_join(test_action_rhythm, by = "STUDENTID") %>%
+  left_join(test_first_answer_times, by = "STUDENTID") %>%
+  left_join(test_navigation, by = "STUDENTID") %>%
+  left_join(df.test %>% 
+              dplyr::select(STUDENTID, Efficiency) %>% 
+              distinct(), 
+            by = "STUDENTID")
+```
+
+```{r}
+sum(is.na(df.train.features.complete))
+```
+
+```{r}
+glimpse((df.train.features.complete))
+```
+
+
+# Correlation Analysis
+
+```{r}
+df <- df.train.features.complete
+
+# compute correlation matrix
+numeric_features <- dplyr::select(df, -STUDENTID, -Efficiency) %>%
+  as.data.frame()
+cor_matrix <- cor(numeric_features, use = "pairwise.complete.obs")
+
+```
+
+
+```{r}
+png("correlation_matrix.png", width = 30, height = 25, units = "in", res = 300)
+corrplot(cor_matrix, 
+         method = "circle", 
+         type = "lower", 
+         order = "hclust", 
+         tl.col = "black", 
+         tl.cex = 0.7,
+         diag = FALSE)
+corrplot
+dev.off()
+
+
+```
+
+
+## Standardize Data
+```{r}
+# features NOT to standardize
+skip_standardize <- c(
+  # RAIS features (already relative to average)
+  "mean_RAIS", "mean_RAIS_problem_solving", "mean_RAIS_open_response",
+  "mean_RAIS_navigation", "mean_RAIS_ui_interaction",
+  
+  # proportion/percentage features (0-1 scale)
+  "essential_answer_prop", "problem_solving_prop", "open_response_prop", 
+  "navigation_prop", "ui_interaction_prop",
+  "very_rapid_hiatus_pct", "rapid_hiatus_pct", "normal_hiatus_pct", 
+  "deliberate_hiatus_pct", "extended_hiatus_pct",
+  "forward_pct",
+  
+  # ratio features (already comparable)
+  "problem_solving_to_answer_ratio", "navigation_to_answer_ratio",
+  "open_response_to_answer_ratio", "ui_interaction_to_answer_ratio",
+  
+  # identifiers and outcome variable
+  "STUDENTID", "Efficiency"
+)
+
+# standardize using z-score
+standardize_features <- function(data, training_data = NULL, skip_cols = skip_standardize) {
+
+  standardized_data <- data
+  
+  numeric_cols <- names(data)[sapply(data, is.numeric)]
+  
+  # columns to standardize (exclude those in skip_cols)
+  cols_to_standardize <- setdiff(numeric_cols, skip_cols)
+
+  if (!is.null(training_data)) {
+    for (col in cols_to_standardize) {
+      if (col %in% names(training_data)) {
+        train_mean <- mean(training_data[[col]], na.rm = TRUE)
+        train_sd <- sd(training_data[[col]], na.rm = TRUE)
+        
+        if (train_sd > 0) {
+          standardized_data[[col]] <- (data[[col]] - train_mean) / train_sd
+        }
+      }
+    }
+  } else {
+    for (col in cols_to_standardize) {
+      col_mean <- mean(data[[col]], na.rm = TRUE)
+      col_sd <- sd(data[[col]], na.rm = TRUE)
+      
+      if (col_sd > 0) {
+        standardized_data[[col]] <- (data[[col]] - col_mean) / col_sd
+      }
+    }
+  }
+  
+  return(standardized_data)
+}
+
+df.train.features.complete$Efficiency <- as.factor(df.train.features.complete$Efficiency)
+df.test.features.complete$Efficiency <- as.factor(df.test.features.complete$Efficiency)
+
+df.train.features.standardized <- standardize_features(df.train.features.complete)
+df.test.features.standardized <- standardize_features(df.test.features.complete, df.train.features.complete)
+
+write.csv(df.train.features.standardized, "train_features_standardized.csv", row.names = FALSE)
+write.csv(df.test.features.standardized, "test_features_standardized.csv", row.names = FALSE)
+```
+
+```{r}
+glimpse(df.train.features.standardized)
+```
+
+# PCA
+
+```{r}
+naep_train <- read_csv("train_features_standardized.csv")
+naep_test <- read_csv("test_features_standardized.csv")
+```
+
+```{r}
+# prepare Efficiency as factor
+naep_train$Efficiency <- as.factor(naep_train$Efficiency)
+
+pca_data <- naep_train %>%
+  dplyr::select(-STUDENTID, -Efficiency) %>%
+  dplyr::select_if(is.numeric)
+
+```
+
+```{r}
+naep_pca <- PCA(pca_data, ncp = 15, graph = FALSE)
+```
+
+```{r}
+fviz_eig(naep_pca, 
+         addlabels = TRUE)
+```
+
+
+```{r}
+eig_values <- get_eigenvalue(naep_pca)
+
+# cumulative variance dataframe
+cumulative_var <- data.frame(
+  dimension = 1:nrow(eig_values),
+  cumulative_variance = eig_values[, "cumulative.variance.percent"]
+)
+cumulative_var
+```
+
+
+```{r}
+# plot cumulative explained variance
+ggplot(cumulative_var, aes(x = dimension, y = cumulative_variance)) + 
+  geom_line(size = 1) + 
+  geom_point() + 
+  labs(title = "Cumulative Explained Variance",
+       x = "Number of Principal Components",
+       y = "Cumulative Variance Explained (%)") +
+  theme_minimal() +
+  scale_x_continuous(breaks = seq(0, max(cumulative_var$dimension), by = 1)) +
+  scale_y_continuous(limits = c(0, 100))
+```
+
+
+```{r}
+var <- get_pca_var(naep_pca)
+```
+
+```{r}
+
+eig_values <- get_eigenvalue(naep_pca)
+
+if (is.data.frame(eig_values)) {
+  variance_col <- "cumulative.variance.percent"
+  if ("cumulative.percentage.of.variance" %in% names(eig_values)) {
+    variance_col <- "cumulative.percentage.of.variance"
+  }
+  cumulative_var <- data.frame(
+    dimension = 1:nrow(eig_values),
+    cumulative_variance = eig_values[, variance_col]
+  )
+  n_components_eigenvalue <- sum(eig_values$eigenvalue > 1)
+
+} else {
+  cumulative_var <- data.frame(
+    dimension = 1:length(eig_values[,1]),
+    cumulative_variance = eig_values[,3]
+  )
+  
+  # components with eigenvalues > 1
+  n_components_eigenvalue <- sum(eig_values[,1] > 1)
+}
+
+# Display cumulative variance
+cumulative_var
+```
+
+```{r, fig.height=6, fig.width=10}
+t(var$coord[,1:5]) |> 
+  as_tibble(rownames = "NA") |> 
+  rename(dimension = `NA`) |> 
+  pivot_longer(cols = -starts_with("dimension"),
+               names_to = "variable",
+               values_to = "value") |> 
+  mutate(importance = value * value,
+         dimension = factor(dimension, levels = paste0("Dim.", 1:5))) |> 
+  group_by(dimension) |>
+  slice_max(importance, n = 10) |>
+  ungroup() |>
+  mutate(dimension = as.factor(dimension),
+         variable = reorder_within(variable,
+                                   by = value,
+                                   within = dimension)) |>	
+  ggplot() +
+  geom_col(aes(y = value,
+               x = variable,
+               fill = value > 0)) +
+  facet_wrap(~ dimension,
+           nrow = 3,
+           ncol = 3,
+           scales = "free_y") +
+  scale_x_reordered() +
+  coord_flip() +
+  guides(fill = "none") +
+  labs(title = "Top 10 Contributors to Principal Components 1-5",
+       x = "Variable",
+       y = "Loading Value") +
+  theme(text = element_text(family = "Times New Roman"),
+      plot.title = element_text(family = "Times New Roman", face = "bold", hjust = 0.5),
+      axis.title = element_text(family = "Times New Roman"),
+      axis.text = element_text(family = "Times New Roman", size = 10),
+      strip.text = element_text(family = "Times New Roman", face = "bold", size = 12))
+```
+
+
+```{r}
+
+# extract PCA loadings (variable coordinates)
+loadings <- naep_pca$var$coord[, 1:10]
+
+# find top features for each component
+for(i in 1:10) {
+  cat("PC", i, "influential features:\n")
+  sorted_indices <- order(abs(loadings[,i]), decreasing = TRUE)
+  top_features <- head(sorted_indices, 10)
+  
+  for(idx in top_features) {
+    feature_name <- rownames(loadings)[idx]
+    loading_value <- loadings[idx, i]
+    cat(sprintf("%-30s %+.4f\n", feature_name, loading_value))
+  }
+  cat("\n")
+}
+```
+
+## Save Data
+
+```{r}
+# extract first 5 PC scores for training data
+train_pca_scores <- as.data.frame(naep_pca$ind$coord[, 1:5])
+
+train_pca_data <- data.frame(
+  STUDENTID = naep_train$STUDENTID,
+  train_pca_scores,
+  Efficiency = naep_train$Efficiency
+)
+
+write.csv(train_pca_data, "train_pca_data.csv", row.names = FALSE)
+
+# for test data, project onto the same PC space
+test_numeric <- naep_test %>%
+  dplyr::select(-STUDENTID, -Efficiency) %>%
+  dplyr::select_if(is.numeric)
+
+test_pca_scores <- predict(naep_pca, newdata = test_numeric)$coord[, 1:5]
+test_pca_scores <- as.data.frame(test_pca_scores)
+
+test_pca_data <- data.frame(
+  STUDENTID = naep_test$STUDENTID,
+  test_pca_scores,  # This contains the projected PC values
+  Efficiency = naep_test$Efficiency
+)
+
+write.csv(test_pca_data, "test_pca_data.csv", row.names = FALSE)
+```
+
+
+# Clustering
+
+## Clustering on 5 PCAs
+```{r}
+set.seed(1234)
+
+naep_with_pca5 <- data.frame(
+  STUDENTID = naep_train$STUDENTID,
+  Efficiency = naep_train$Efficiency,
+  naep_pca$ind$coord[, 1:5]
+)
+
+# gaussian mixture model
+gmm_model5 <- Mclust(naep_with_pca5[, 3:7], G = 2:16)
+summary(gmm_model5)
+```
+
+```{r}
+plot(gmm_model5, what = "BIC")
+cat("Model type:", gmm_model5$modelName, "\n")
+```
+
+```{r}
+# change font style
+old_par <- par(no.readonly = TRUE)
+
+par(family = "Times New Roman",
+    font.main = 2, 
+    font.lab = 2, 
+    cex.main = 1.2,   
+    adj = 0.5) 
+
+plot(gmm_model5, what = "BIC")
+
+title(main = "Gaussian Mixture Model Selection", font.main = 2)
+
+par(old_par)
+```
+
+
+```{r}
+cat("Number of clusters:", gmm_model5$G, "\n")
+```
+
+```{r}
+# visualize clusters in first two dimensions
+plot(gmm_model5, what = "classification", 
+     dimens = c(1,2),
+     main = "GMM Clustering Results (PC1 vs PC2)")
+
+naep_with_clusters5 <- naep_with_pca5
+naep_with_clusters5$cluster <- gmm_model5$classification
+
+# cross-tabulate clusters with Efficiency
+cat("Relationship between clusters and efficiency:\n")
+table(Cluster = naep_with_clusters5$cluster, 
+      Efficiency = naep_with_clusters5$Efficiency)
+```
+## Mapping Clusters on PC
+
+```{r}
+# calculate cluster centers in the PC space
+cluster_centers <- aggregate(naep_with_clusters5[, 3:7], 
+                            by = list(Cluster = naep_with_clusters5$cluster), 
+                            FUN = mean)
+
+# convert to long format
+centers_long <- melt(cluster_centers, 
+                    id.vars = "Cluster", 
+                    variable.name = "Component", 
+                    value.name = "Value")
+
+# calculate efficiency percentage per cluster for labeling
+efficiency_by_cluster <- aggregate(Efficiency == "TRUE" ~ cluster, 
+                                 data = naep_with_clusters5, 
+                                 FUN = mean)
+colnames(efficiency_by_cluster) <- c("Cluster", "EfficiencyRate")
+
+# calculate cluster sizes
+cluster_sizes <- as.data.frame(table(naep_with_clusters5$cluster))
+colnames(cluster_sizes) <- c("Cluster", "Size")
+cluster_sizes$Cluster <- as.numeric(as.character(cluster_sizes$Cluster))
+
+# join with centers
+efficiency_by_cluster <- merge(efficiency_by_cluster, cluster_sizes, by = "Cluster")
+centers_long <- merge(centers_long, efficiency_by_cluster, by = "Cluster")
+
+# create cluster labels
+centers_long$ClusterLabel <- paste0("Cluster ", centers_long$Cluster, 
+                                   " (", round(centers_long$EfficiencyRate*100), "% Efficient, n=", 
+                                   centers_long$Size, ")")
+
+# order clusters by % of efficient students
+ordered_clusters <- unique(centers_long$ClusterLabel[order(centers_long$EfficiencyRate)])
+centers_long$ClusterLabel <- factor(centers_long$ClusterLabel, levels = ordered_clusters)
+
+# create heatmap
+
+ggplot(centers_long, aes(x = Component, y = ClusterLabel, fill = Value)) +
+  geom_tile() +
+  scale_fill_viridis_c(option = "cividis", direction = 1, begin = 0, end = 1) +
+  geom_text(aes(label = sprintf("%.2f", Value)), 
+            color = ifelse((centers_long$Value) > 3, "black", "white"), 
+            size = 3,
+            family = "Times New Roman") +
+  labs(title = "Cluster Profiles Across Principal Components",
+       subtitle = "Ordered by % of Efficient Students per Cluster (ascending)",
+       caption = "Values represent mean component scores for each cluster",
+       x = "Principal Component", 
+       y = "") +
+  theme_minimal() +
+  theme(text = element_text(family = "Times New Roman"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.title = element_text(face = "bold", hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        plot.caption = element_text(hjust = 0.5))
+```
+

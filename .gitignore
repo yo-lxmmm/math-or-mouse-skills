@@ -1,0 +1,17 @@
+# Data files
+*.csv
+*.RData
+
+# R environment
+.Rhistory
+.RData
+.Rproj.user/
+
+# macOS
+.DS_Store
+
+# Images
+*.png
+
+# Data folders
+NAEP 2018 Coding Mining Contest Data/

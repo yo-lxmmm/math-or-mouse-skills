@@ -1,0 +1,253 @@
+---
+title: "Math or Mouse (Pt 1)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+library(FactoMineR)
+library(factoextra) #For PCA 
+library(stringr)
+library(tidytext)
+library(mclust) # FOR GMM
+library(gt)
+library(readr)
+```
+
+# Read the data 
+
+## read the data 
+```{r data read}
+train<-read.csv("NAEP 2018 Coding Mining Contest Data/data_a_train.csv")
+data_train_label <- read.csv("NAEP 2018 Coding Mining Contest Data/data_train_label.csv")
+test_hidden <- read.csv("NAEP 2018 Coding Mining Contest Data/data_a_hidden_30.csv")
+test_hidden_label <-read.csv("NAEP 2018 Coding Mining Contest Data/hidden_label.csv")
+test_hidden_10 <- read.csv("NAEP 2018 Coding Mining Contest Data/data_a_hidden_10.csv")
+test_hidden_20 <- read.csv("NAEP 2018 Coding Mining Contest Data/data_a_hidden_20.csv")
+```
+
+```{r data glimpse, include=FALSE}
+glimpse(train)
+glimpse(data_train_label)
+glimpse(test_hidden)
+glimpse(test_hidden_label)
+
+identical(train$StudentId, data_train_label$StudentId)
+#check whether the student ID number is identical in both data_train and data_train_label
+identical(test_hidden$StudentId, test_hidden_label$StudentId)
+#check whether the student ID number is identical in both test_hidden and test_hidden_label
+```
+
+#Data Cleansing 
+
+## 1). Merge the data 
+```{r data merge}
+df.train <- train %>% 
+ full_join(data_train_label, by = "STUDENTID")
+
+df.test <- test_hidden %>% 
+ inner_join(test_hidden_label, by = "STUDENTID")
+
+#mutate the variable name 
+df.train<- df.train %>% 
+  rename("Efficiency" = EfficientlyCompletedBlockB)
+glimpse(df.train) 
+
+#save the df,train as the csv file in local
+write.csv(df.train, "df_train.csv")
+
+#mutate the variable name 
+df.test <- df.test %>% 
+  rename("Efficiency" = EfficientlyCompletedBlockB)
+glimpse(df.test)
+count(df.test, STUDENTID)
+```
+
+## 2). data cleaning for 'observable' 
+```{r}
+#check the number of observable 
+observable_count<-(count(df.train, Observable))
+print(observable_count) %>% 
+  arrange(desc(n))
+# we do not need "No", "OK", "Yes". "Leave Section"
+#No ; 98 -> leave the section ? no 
+#Ok: 398
+#Yes: 838
+#Leave Section: 834 # leave the section poptup 
+
+#remove the observable that we do not need
+df.train <- df.train %>% 
+  filter(Observable != "No") %>% 
+  filter(Observable != "OK") %>% 
+  filter(Observable != "Yes") %>% 
+  filter(Observable != "Leave Section")
+
+df.test <- df.test %>% 
+  filter(Observable != "No") %>% 
+  filter(Observable != "OK") %>% 
+  filter(Observable != "Yes") %>% 
+  filter(Observable != "Leave Section")
+
+#check the cleaning 
+length(unique(df.train$Observable))
+length(unique(df.test$Observable))
+#total 38 observables
+
+```
+
+#check the number of observable
+```{r}
+#select only Observable variable from df.train
+df.train.ob <- df.train %>% 
+  dplyr::select(Observable)
+
+df.test.ob <-df.test %>% 
+  dplyr::select(Observable)
+
+df.observable <- rbind(df.train.ob, df.test.ob)
+
+df.observable <- df.observable %>%
+  mutate(Observable = factor(Observable, levels = unique(df.observable$Observable)))
+
+df.observable_count <- df.observable %>%
+  count(Observable) %>%
+  arrange(desc(n)) %>%
+  mutate(no = row_number()) %>%  # Add numbering column
+  relocate(no, .before = Observable)
+
+# Display table using gt
+gt(df.observable_count)
+```
+
+## 3). Create a new data based on STUDENT ID 
+```{r}
+# Grouping by StudentID, AccessionNumber, and ItemType to count the observable for each student / each item. 
+df_summary <- df.train %>%
+  group_by(STUDENTID, AccessionNumber, ItemType, Observable, Efficiency) %>%
+  summarise(Count = n(), .groups = 'drop') %>%
+  pivot_wider(names_from = Observable, values_from = Count, values_fill = list(Count = 0))
+
+# Print the trasformed data
+head(df_summary)
+
+# Data cleansing : Average all the observable based on studentID (ignore differnt itemtype)
+df_summary_student <- df_summary%>%
+  group_by(STUDENTID, Efficiency) %>%
+  summarise(across(where(is.numeric), mean, na.rm = TRUE), .groups = 'drop')
+
+glimpse(df_summary_student)
+view(df_summary_student)
+
+#check STUDENTID if all the observables are 0.
+df_summary_student_missing<-df_summary_student %>%
+  dplyr::select(-c(STUDENTID, Efficiency)) %>%
+  filter_all(all_vars(. != 0))
+
+# check the equation
+df_summary_equation<-df_summary %>%
+  dplyr::select(STUDENTID, AccessionNumber, ItemType, `Equation Editor Button`, `Math Keypress`) %>% 
+  filter(`Math Keypress` != 0)
+```
+
+
+# Run the PCA 
+> First Model : Do not consider differnt Item type. Only consider n = 1232 students. Average all the observable items by students. 
+
+```{r}
+#Run PCA
+df_student_pca <- df_summary_student %>%
+  dplyr::select(-c(STUDENTID, Efficiency))
+pca<-PCA(df_student_pca)
+
+#Scree plot with factoextra and ggplot2
+fviz_eig(pca, addlabels = TRUE, ylim = c(0, 25), 
+         barfill = "grey",   # bar fill color
+         barcolor = "grey") + # bar outline color
+  ggtitle("Scree Plot") + 
+  theme_minimal(base_family = "Times New Roman") +
+  theme(plot.title = element_text(size = 15, color = "#2E2D29", hjust = 0.5, face = "bold"),
+        axis.title.y = element_text(color = "#2E2D29", size = 12),
+        axis.title.x = element_text(color = "#2E2D29", size = 12))
+
+#calculate the eigenvalue 
+eig.val<-get_eigenvalue(pca)
+
+#change the eigenvalue to dataframe
+df_eig<-data.frame(
+  PC  = 1:15,
+  CumVar = eig.val[1:15, "cumulative.variance.percent"])
+
+print(df_eig)
+
+# cumulative variance plot
+ggplot(df_eig, aes(x = PC, y = CumVar)) +
+  geom_line() +
+  geom_point() +
+  labs(x = "Principal Components",
+       y = "Cumulative Variance Explained (%)",
+       title = "Cumulative Variance Plot (Top 15 PCs)")+
+  theme_minimal(base_family = "Times New Roman")+
+  theme(plot.title = element_text(size = 15, color = "#2E2D29", hjust = 0.5, face = "bold"),
+        axis.title.y = element_text(color = "#2E2D29", size = 12),
+        axis.title.x = element_text(color = "#2E2D29", size = 12))+
+  #add label of y for each point with decimal 2
+  geom_text(aes(label = paste0(round(CumVar, 2), "%")),
+            hjust = 0.5, vjust = -0.5,
+            size = 3)+
+  scale_x_continuous(breaks = seq(1, 15, 1))
+```
+
+> Including three PCs
+
+```{r}
+# Extract the PCA loadings only with three dimension
+var <- get_pca_var(pca)
+var$coord <- var$coord[,1:4]
+
+#plot the PCA loadings
+t(var$coord) |> 
+  as_tibble(rownames = "NA") |> 
+  rename(dimension = `NA`) |> 
+  pivot_longer(cols = -starts_with("dimension"),
+               names_to = "variable",
+               values_to = "value") |> 
+  mutate(importance = value * value,
+         dimension = factor(dimension,
+                            levels = paste0("Dim.", 1:4)))|>
+  group_by(dimension) |> 
+  slice_max(importance, n = 6) |> 
+  ungroup() |> 
+  mutate(dimension = as.factor(dimension),
+         variable = str_trunc(variable, width = 30, side = "right"),
+         variable = reorder_within(variable,
+                                   by = value,
+                                   within = dimension)) |>  
+  ggplot() +
+  geom_col(aes(y = value,
+               x = variable,
+               fill = value > 0)) +
+  facet_wrap(~ dimension,
+           nrow = 2,
+           scales = "free_y") +
+  scale_x_reordered() +
+  coord_flip() +
+  guides(fill = "none") +
+  labs(
+    title = "Top 6 Contributing Observables per Principal Component (Top 4 PCs)",
+    x = "Observable (Top 6)",
+    y = "Loading Value") +
+  theme_minimal(base_size = 12, base_family = "Times New Roman") +
+  theme(
+    strip.text = element_text(face = "bold", size = 13, hjust = 0.5),
+    axis.text.x = element_text(angle = 45, hjust = 1),  
+    axis.text.y = element_text(size = 12, color = "black"), # Adjusted size and color here
+    plot.title = element_text(face= "bold", size = 15, color = "#2E2D29", hjust = 0.5),
+    axis.title.y = element_text(face = "bold", color = "#2E2D29", size = 12),
+    axis.title.x = element_text(face = "bold", color = "#2E2D29", size = 12))
+  #change the color of the bar
+  # scale_fill_manual(values = c("TRUE" = "skyblue", "FALSE" = "#2E2D29"))
+
+```
